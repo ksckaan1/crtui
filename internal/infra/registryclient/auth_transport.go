@@ -86,11 +86,28 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	challenge := resp.Header.Get("WWW-Authenticate")
-	if !isBearerChallenge(challenge) {
-		return resp, nil
+	if isBearerChallenge(challenge) {
+		return t.retryWithChallenge(req, resp, challenge)
+	}
+	if isBasicChallenge(challenge) {
+		return t.retryWithBasicAuth(req, resp)
 	}
 
-	return t.retryWithChallenge(req, resp, challenge)
+	return resp, nil
+}
+
+func (t *authTransport) retryWithBasicAuth(req *http.Request, unauthorized *http.Response) (*http.Response, error) {
+	if t.username == "" || t.password == "" {
+		return unauthorized, nil
+	}
+
+	unauthorized.Body.Close()
+
+	cloned := req.Clone(req.Context())
+	cloned.Header = req.Header.Clone()
+	cloned.SetBasicAuth(t.username, t.password)
+
+	return t.base.RoundTrip(cloned)
 }
 
 func (t *authTransport) retryWithChallenge(req *http.Request, unauthorized *http.Response, challenge string) (*http.Response, error) {
@@ -220,6 +237,10 @@ func cloneWithAuthorization(req *http.Request, token string) *http.Request {
 
 func isBearerChallenge(header string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(header)), "bearer ")
+}
+
+func isBasicChallenge(header string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(header)), "basic ")
 }
 
 func parseChallenge(header string) map[string]string {
