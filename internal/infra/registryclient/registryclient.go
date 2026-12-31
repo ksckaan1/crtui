@@ -46,10 +46,6 @@ func New(baseURL, username, password string) *RegistryClient {
 		SetDisableWarn(true).
 		SetTransport(at)
 
-	if username != "" && password != "" {
-		client = client.SetBasicAuth(username, password)
-	}
-
 	return &RegistryClient{
 		client:           client,
 		BaseURL:          baseURL,

@@ -1,6 +1,7 @@
 package registryclient
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ksckaan1/crtui/internal/core/enums/registrystatus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -191,6 +193,108 @@ func TestIsBearerChallenge(t *testing.T) {
 	require.True(t, isBearerChallenge(`bearer realm="https://example.com/token"`))
 	require.False(t, isBearerChallenge(`Basic realm="example"`))
 	require.False(t, isBearerChallenge(""))
+}
+
+func TestIsBasicChallenge(t *testing.T) {
+	require.True(t, isBasicChallenge(`Basic realm="example"`))
+	require.True(t, isBasicChallenge(`basic realm="example"`))
+	require.False(t, isBasicChallenge(`Bearer realm="https://example.com/token"`))
+	require.False(t, isBasicChallenge(""))
+}
+
+func TestAuthTransportBasicChallengeFlow(t *testing.T) {
+	var retryAuthRaw atomic.Value
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if auth == "" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="registry"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		retryAuthRaw.Store(auth)
+
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "user" || pass != "pass" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	at := newAuthTransport("user", "pass")
+	at.SetBase(server.Client().Transport)
+
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/v2/", nil)
+	require.NoError(t, err)
+
+	resp, err := at.RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Contains(t, retryAuthRaw.Load(), "Basic ")
+}
+
+// TestAuthTransportForgejoStyleBearerFlow simulates Forgejo: it answers Basic
+// auth on /v2/ with a bare 401 (no Bearer challenge), so the initial request
+// must stay unauthenticated to receive the challenge and exchange a token.
+func TestAuthTransportForgejoStyleBearerFlow(t *testing.T) {
+	var (
+		basicOnRegistryRaw atomic.Value
+		tokenAuthRaw       atomic.Value
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/token":
+			tokenAuthRaw.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"token": "forgejo-token", "expires_in": 300}`)
+		case "/v2/", "/v2/_catalog":
+			if r.Header.Get("Authorization") == "Bearer forgejo-token" {
+				w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				if r.URL.Path == "/v2/_catalog" {
+					fmt.Fprint(w, `{"repositories": ["foo/bar"]}`)
+				}
+				return
+			}
+
+			if strings.HasPrefix(r.Header.Get("Authorization"), "Basic ") {
+				basicOnRegistryRaw.Store(r.Header.Get("Authorization"))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+
+			w.Header().Set(
+				"WWW-Authenticate",
+				fmt.Sprintf(`Bearer realm="%s/v2/token",service="forgejo",scope=""`, r.Host),
+			)
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := New(server.URL, "user", "pass")
+	t.Cleanup(func() { _ = client.Close() })
+
+	info, err := client.GetRegistryInfo(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, registrystatus.Online, info.Status)
+
+	repositories, err := client.ListRepositories(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"foo/bar"}, repositories)
+
+	require.Nil(t, basicOnRegistryRaw.Load(), "registry API must not receive Basic auth")
+	require.Contains(t, tokenAuthRaw.Load(), "Basic ")
 }
 
 func TestRequestScope(t *testing.T) {
